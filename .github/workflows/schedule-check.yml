@@ -1,0 +1,35 @@
+name: Spawtz Schedule Sync
+
+on:
+  schedule:
+    # Friday 22:00 UTC = Saturday 08:00 AEST / 09:00 AEDT (Sydney)
+    - cron: "0 22 * * 5"
+  workflow_dispatch:
+
+concurrency:
+  group: schedule-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Sync fixtures to Google Calendar
+        env:
+          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+          FIXTURES_URL: ${{ vars.FIXTURES_URL }}
+          TEAM_NAME: ${{ vars.TEAM_NAME }}
+          CALENDAR_NAME: ${{ vars.CALENDAR_NAME }}
+          TIMEZONE: ${{ vars.TIMEZONE }}
+          GAME_DURATION_MIN: ${{ vars.GAME_DURATION_MIN }}
+          LOCATION: ${{ vars.LOCATION }}
+        run: python check_schedule.py
