@@ -2,8 +2,9 @@ name: Spawtz Schedule Sync
 
 on:
   schedule:
-    # Friday 22:00 UTC = Saturday 08:00 AEST / 09:00 AEDT (Sydney)
-    - cron: "0 22 * * 5"
+    # Daily 22:00 UTC = 08:00 AEST / 09:00 AEDT (Sydney). Daily because the
+    # league's result-upload timing is unknown; runs are idempotent.
+    - cron: "0 22 * * *"
   workflow_dispatch:
 
 concurrency:
@@ -27,6 +28,7 @@ jobs:
         env:
           GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
           FIXTURES_URL: ${{ vars.FIXTURES_URL }}
+          STANDINGS_URL: ${{ vars.STANDINGS_URL }}
           TEAM_NAME: ${{ vars.TEAM_NAME }}
           CALENDAR_NAME: ${{ vars.CALENDAR_NAME }}
           TIMEZONE: ${{ vars.TIMEZONE }}

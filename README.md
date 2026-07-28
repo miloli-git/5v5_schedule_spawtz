@@ -6,11 +6,12 @@ Sibling of [oztag_schedule_assemblesports](https://github.com/miloli-git/oztag_s
 
 ## What it does
 
-- Runs every Saturday morning (Sydney time), plus on demand
-- Scrapes the Spawtz fixtures page (server rendered HTML, no auth needed)
+- Runs daily at 8am Sydney, plus on demand
+- Scrapes the Spawtz fixtures page (server rendered HTML, no auth needed) and the standings page, where played rounds and their scores live after rolling off the fixtures page
 - Creates a Google Calendar owned by a service account, makes it public
 - Upserts one event per fixture, keyed by the Spawtz fixture id, so time or opponent changes update in place and removed future fixtures are deleted
-- Prints subscribe links and an upcoming fixtures table in the Actions run summary
+- Once a result is posted, the score goes into the event title (team's tally first); upcoming events carry the team's ladder position in the description
+- Prints subscribe links, the ladder line, and a fixtures and results table in the Actions run summary, and logs when played games are still missing results (to learn the league's upload timing)
 
 No one needs a Google account with edit access. The service account owns the calendar; everyone else just subscribes to a link.
 
@@ -29,6 +30,7 @@ All optional, set as repo **Variables**:
 | Variable | Default | Description |
 |---|---|---|
 | `FIXTURES_URL` | 5v5 Sydney league 1309, season 21 | Full Spawtz fixtures URL including SeasonId |
+| `STANDINGS_URL` | `FIXTURES_URL` with `/Standings` | Spawtz standings URL (results + ladder) |
 | `TEAM_NAME` | `Giroud Sandstorm` | Team to track, must match the page exactly |
 | `CALENDAR_NAME` | same as `TEAM_NAME` | Google Calendar name |
 | `TIMEZONE` | `Australia/Sydney` | IANA timezone |

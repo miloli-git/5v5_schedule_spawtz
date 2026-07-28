@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""Scrape a Spawtz fixtures page for one team and sync the games to a Google Calendar.
+"""Scrape Spawtz fixtures + standings for one team and sync to a Google Calendar.
 
 The calendar is created and owned by the service account, made public, and the
 subscribe links are printed on every run. Events are keyed by the Spawtz fixture id
 (stored in an extended property) so reruns update in place, and future fixtures that
 disappear from the page are removed.
 
+Played rounds roll off the fixtures page, so recent rounds and their scores are
+read from the standings page (same FTable markup) and merged in. A played game's
+score goes into the event title; the team's ladder line goes into upcoming
+events' descriptions.
+
 Environment:
   GOOGLE_CREDENTIALS_JSON  service account key JSON (raw string). Required unless --dry-run.
   FIXTURES_URL             Spawtz fixtures URL (default: 5v5 Sydney league 1309 season 21)
+  STANDINGS_URL            Spawtz standings URL (default: FIXTURES_URL with /Standings)
   TEAM_NAME                team to track (default: Giroud Sandstorm)
   CALENDAR_NAME            calendar summary (default: TEAM_NAME)
   TIMEZONE                 IANA tz (default: Australia/Sydney)
@@ -34,6 +40,11 @@ DEFAULT_URL = (
 
 # "or" fallbacks: unset GitHub Actions vars arrive as empty strings
 FIXTURES_URL = os.environ.get("FIXTURES_URL") or DEFAULT_URL
+# Played rounds roll off the fixtures page; their results only appear on the
+# standings page, which repeats the same FTable markup for recent rounds.
+STANDINGS_URL = os.environ.get("STANDINGS_URL") or FIXTURES_URL.replace(
+    "/Fixtures", "/Standings"
+)
 TEAM_NAME = os.environ.get("TEAM_NAME") or "Giroud Sandstorm"
 CALENDAR_NAME = os.environ.get("CALENDAR_NAME") or TEAM_NAME
 TIMEZONE = os.environ.get("TIMEZONE") or "Australia/Sydney"
@@ -43,25 +54,25 @@ LOCATION = os.environ.get("LOCATION") or "5v5 Sydney, Camellia NSW"
 FIXTURE_ID_PROP = "spawtzFixtureId"
 
 
-def fetch_html():
-    local = os.environ.get("FIXTURES_HTML_FILE")
+def fetch_html(url, local_env_var):
+    local = os.environ.get(local_env_var)
     if local:
         with open(local, encoding="utf-8") as f:
             return f.read()
-    resp = requests.get(FIXTURES_URL, timeout=30, headers={"User-Agent": "Mozilla/5.0"})
+    resp = requests.get(url, timeout=30, headers={"User-Agent": "Mozilla/5.0"})
     resp.raise_for_status()
     return resp.text
 
 
-def parse_fixtures(html):
-    """Return (league_title, [fixture dicts]) for TEAM_NAME from the FTable."""
+def parse_fixtures(html, required=True):
+    """Return (league_title, [fixture dicts]) for TEAM_NAME from the FTables."""
     soup = BeautifulSoup(html, "html.parser")
     title_tag = soup.find("h3")
     league_title = title_tag.get_text(" ", strip=True) if title_tag else ""
     league_title = re.sub(r"\s*-\s*\(.*$", "", league_title)
 
     tables = soup.find_all("table", class_="FTable")
-    if not tables:
+    if not tables and required:
         raise RuntimeError("No table.FTable found. Page layout may have changed.")
 
     tz = ZoneInfo(TIMEZONE)
@@ -97,13 +108,14 @@ def parse_fixtures(html):
         nobr = score_td.find(attrs={"data-fixture-id": True}) if score_td else None
         fixture_id = nobr["data-fixture-id"] if nobr else f"{current_date}-{time_text}"
 
-        opponent = away_name if home_name == TEAM_NAME else home_name
+        is_home = home_name == TEAM_NAME
         fixtures.append(
             {
                 "fixture_id": str(fixture_id),
                 "start": start,
                 "end": start + timedelta(minutes=GAME_DURATION_MIN),
-                "opponent": opponent,
+                "opponent": away_name if is_home else home_name,
+                "is_home": is_home,
                 "area": area,
                 "score": "" if score_text.lower() == "vs" else score_text,
             }
@@ -111,18 +123,98 @@ def parse_fixtures(html):
     return league_title, fixtures
 
 
-def build_event(fx, league_title):
+def parse_ladder(html):
+    """Return TEAM_NAME's row from the standings STTable, or None."""
+    soup = BeautifulSoup(html, "html.parser")
+    table = soup.find("table", class_="STTable")
+    if table is None:
+        return None
+    for tr in table.find_all("tr"):
+        team_td = tr.find("td", class_="STTeamCell")
+        if team_td is None or team_td.get_text(" ", strip=True) != TEAM_NAME:
+            continue
+        # cells after the team cell: Pld W L D FF FA F A Dif B Pts
+        tds = tr.find_all("td")
+        team_idx = tds.index(team_td)
+        stats = [td.get_text(strip=True) for td in tds[team_idx + 1 :]]
+        if len(stats) < 11:
+            return None
+        pld, w, l, d, _ff, _fa, f, a, _dif, _b, pts = stats[:11]
+        return {
+            "position": tr.get("data-position", "?"),
+            "played": pld,
+            "record": f"{w}W {l}L {d}D",
+            "for_against": f"{f}:{a}",
+            "points": pts,
+        }
+    return None
+
+
+def ladder_line(ladder):
+    return (
+        f"Ladder: {ordinal(ladder['position'])} | {ladder['record']} after "
+        f"{ladder['played']} | {ladder['for_against']} | {ladder['points']} pts"
+    )
+
+
+def ordinal(n):
+    try:
+        n = int(n)
+    except ValueError:
+        return str(n)
+    suffix = {1: "st", 2: "nd", 3: "rd"}.get(n % 10 if n % 100 not in (11, 12, 13) else 0, "th")
+    return f"{n}{suffix}"
+
+
+def merge_fixtures(primary, extra):
+    """Merge standings-page fixtures (extra) into fixtures-page ones (primary).
+
+    Standings-page rows win when they carry a score; standings-only rows
+    (played rounds that rolled off the fixtures page) are added.
+    """
+    by_id = {fx["fixture_id"]: fx for fx in primary}
+    for fx in extra:
+        have = by_id.get(fx["fixture_id"])
+        if have is None or (fx["score"] and not have["score"]):
+            by_id[fx["fixture_id"]] = fx
+    return sorted(by_id.values(), key=lambda fx: fx["start"])
+
+
+def display_score(fx):
+    """Score with TEAM_NAME's tally first regardless of home/away.
+
+    Spawtz shows scores home-first; the exact separator is unknown until the
+    league posts its first result, so fall back to the raw text if it doesn't
+    look like two numbers.
+    """
+    if not fx["score"]:
+        return ""
+    m = re.fullmatch(r"(\d+)\s*[-–v:]*\s*(\d+)", fx["score"])
+    if not m:
+        return fx["score"]
+    home, away = m.group(1), m.group(2)
+    return f"{home} - {away}" if fx["is_home"] else f"{away} - {home}"
+
+
+def build_event(fx, league_title, ladder=None, now=None):
+    score = display_score(fx)
+    summary = f"{TEAM_NAME} vs {fx['opponent']}"
+    if score:
+        summary += f" ({score})"
     desc_lines = [f"{TEAM_NAME} vs {fx['opponent']}"]
     if fx["area"]:
         desc_lines.append(fx["area"])
-    if fx["score"]:
-        desc_lines.append(f"Result: {fx['score']}")
+    if score:
+        desc_lines.append(f"Result ({TEAM_NAME} first): {score}")
+    if ladder and now is not None and fx["start"] > now:
+        desc_lines.append(ladder_line(ladder))
     if league_title:
         desc_lines.append(league_title)
     desc_lines.append(f"Fixtures: {FIXTURES_URL}")
+    desc_lines.append(f"Standings: {STANDINGS_URL}")
     location = f"{fx['area']}, {LOCATION}" if fx["area"] else LOCATION
     return {
-        "summary": f"{TEAM_NAME} vs {fx['opponent']}",
+        "summary": summary,
         "location": location,
         "description": "\n".join(desc_lines),
         "start": {"dateTime": fx["start"].isoformat(), "timeZone": TIMEZONE},
@@ -219,12 +311,28 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="scrape and print, no Google calls")
     args = parser.parse_args()
 
-    league_title, fixtures = parse_fixtures(fetch_html())
+    league_title, fixtures = parse_fixtures(fetch_html(FIXTURES_URL, "FIXTURES_HTML_FILE"))
+    standings_html = fetch_html(STANDINGS_URL, "STANDINGS_HTML_FILE")
+    _, recent = parse_fixtures(standings_html, required=False)
+    fixtures = merge_fixtures(fixtures, recent)
+    ladder = parse_ladder(standings_html)
+
+    now = datetime.now(ZoneInfo(TIMEZONE))
+    played = [fx for fx in fixtures if fx["start"] < now]
+    pending = [fx for fx in played if not fx["score"]]
     print(f"League: {league_title}")
     print(f"Found {len(fixtures)} fixtures for {TEAM_NAME}:")
     for fx in fixtures:
-        score = f"  [{fx['score']}]" if fx["score"] else ""
+        score = f"  [{display_score(fx)}]" if fx["score"] else ""
         print(f"  {fx['start']:%a %d %b %Y %I:%M%p}  {fx['area']:<10} vs {fx['opponent']}{score}")
+    if ladder:
+        print(ladder_line(ladder))
+    # log whether results are up yet, to learn the league's upload timing
+    if pending:
+        print(f"Results not yet posted for {len(pending)} played game(s): "
+              + ", ".join(f"{fx['start']:%d %b}" for fx in pending))
+    elif played:
+        print("All played games have results posted.")
 
     if args.dry_run:
         return
@@ -240,7 +348,7 @@ def main():
     seen, added, updated = set(), 0, 0
     for fx in fixtures:
         seen.add(fx["fixture_id"])
-        desired = build_event(fx, league_title)
+        desired = build_event(fx, league_title, ladder=ladder, now=now)
         ev = existing.get(fx["fixture_id"])
         if ev is None:
             service.events().insert(calendarId=cal_id, body=desired).execute()
@@ -250,7 +358,6 @@ def main():
             updated += 1
 
     removed = 0
-    now = datetime.now(ZoneInfo(TIMEZONE))
     for fid, ev in existing.items():
         if fid in seen:
             continue
@@ -271,12 +378,21 @@ def main():
         with open(summary_path, "a", encoding="utf-8") as f:
             f.write(f"### {CALENDAR_NAME} schedule sync\n\n")
             f.write(f"{added} added, {updated} updated, {removed} removed\n\n")
+            if ladder:
+                f.write(f"{ladder_line(ladder)}\n\n")
+            if pending:
+                f.write(
+                    "Results not yet posted for: "
+                    + ", ".join(f"{fx['start']:%d %b}" for fx in pending)
+                    + "\n\n"
+                )
             for label, url in links.items():
                 f.write(f"- **{label}**: {url}\n")
-            f.write("\n| Date | Time | Court | Opponent |\n|---|---|---|---|\n")
+            f.write("\n| Date | Time | Court | Opponent | Result |\n|---|---|---|---|---|\n")
             for fx in fixtures:
                 f.write(
-                    f"| {fx['start']:%a %d %b} | {fx['start']:%I:%M%p} | {fx['area']} | {fx['opponent']} |\n"
+                    f"| {fx['start']:%a %d %b} | {fx['start']:%I:%M%p} | {fx['area']} "
+                    f"| {fx['opponent']} | {display_score(fx) or ''} |\n"
                 )
 
 
